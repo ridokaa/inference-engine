@@ -297,7 +297,10 @@ struct VkModel::Impl {
 
     Buf &make(VkDeviceSize size, bool host) {
         size = std::max<VkDeviceSize>(4, (size + 3) & ~VkDeviceSize(3));
-        if (size > props.limits.maxStorageBufferRange) throw std::runtime_error("vulkan: buffer exceeds maxStorageBufferRange");
+        // RADV allows ~4 GiB per buffer; CPU fallbacks like lavapipe only 128 MiB
+        if (size > props.limits.maxStorageBufferRange)
+            throw std::runtime_error("vulkan: " + std::to_string(size >> 20) + " MiB buffer exceeds maxStorageBufferRange (" +
+                                     std::to_string(props.limits.maxStorageBufferRange >> 20) + " MiB) on " + props.deviceName);
         Buf &b = bufs.emplace_back();
         b.size = size;
         VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};

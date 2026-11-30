@@ -1,10 +1,12 @@
 #include "tokenizer.h"
 
+#include <locale.h>
 #include <wctype.h>
 #if __APPLE__
 #include <xlocale.h>
 #endif
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <stdexcept>
 

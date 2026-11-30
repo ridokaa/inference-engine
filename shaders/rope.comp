@@ -1,0 +1,17 @@
+#version 450
+// rotary embedding in place on n_heads vectors of hd floats starting at v[off]
+layout(local_size_x = 64) in;
+layout(binding = 0) buffer V { float v[]; };
+layout(binding = 1) readonly buffer F { float freqs[]; };
+layout(push_constant) uniform P { uint n_heads, hd, pos, off, neox; } p;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x, half_hd = p.hd / 2u;
+    if (idx >= p.n_heads * half_hd) return;
+    uint h = idx / half_hd, i = idx % half_hd, base = p.off + h * p.hd;
+    uint a = base + (p.neox != 0u ? i : 2u * i), b = base + (p.neox != 0u ? i + half_hd : 2u * i + 1u);
+    float th = float(p.pos) * freqs[i], c = cos(th), s = sin(th);
+    float va = v[a], vb = v[b];
+    v[a] = va * c - vb * s;
+    v[b] = va * s + vb * c;
+}

@@ -1,0 +1,112 @@
+#version 450
+// y[y_off + row] (+)= dot(W row, x) (+ bias[row]); one workgroup per row.
+// Compiled once per weight type: -DTYPE_F32 / F16 / Q8_0 / Q4_0 / Q4_K / Q6_K.
+// Weights are read as raw bytes out of a uint array, so no 8/16-bit storage extension is needed.
+// ponytail: byte-at-a-time loads, one row per workgroup; M4 replaces this with wide loads + subgroup reductions.
+layout(local_size_x = 64) in;
+
+layout(binding = 0) readonly buffer W { uint w[]; };
+layout(binding = 1) readonly buffer X { float x[]; };
+layout(binding = 2) buffer Y { float y[]; };
+layout(binding = 3) readonly buffer B { float bias[]; };
+
+layout(push_constant) uniform P {
+    uint n_in, n_out, y_off, flags;  // flags: 1 = add bias, 2 = accumulate into y
+} p;
+
+shared float red[64];
+
+uint u8(uint off) { return (w[off >> 2] >> ((off & 3u) * 8u)) & 0xFFu; }
+int i8(uint off) { return bitfieldExtract(int(w[off >> 2]), int((off & 3u) * 8u), 8); }
+float f16(uint off) { return unpackHalf2x16(w[off >> 2] >> ((off & 2u) * 8u)).x; }  // off is 2-aligned
+
+#if defined(TYPE_F32)
+uint row_bytes(uint n) { return n * 4u; }
+float dot32(uint rb, uint j) {
+    float s = 0.0;
+    for (uint l = 0; l < 32u; l++) s += uintBitsToFloat(w[(rb >> 2) + j * 32u + l]) * x[j * 32u + l];
+    return s;
+}
+#elif defined(TYPE_F16)
+uint row_bytes(uint n) { return n * 2u; }
+float dot32(uint rb, uint j) {
+    float s = 0.0;
+    for (uint l = 0; l < 32u; l++) s += f16(rb + (j * 32u + l) * 2u) * x[j * 32u + l];
+    return s;
+}
+#elif defined(TYPE_Q8_0)  // f16 d, int8 q[32]
+uint row_bytes(uint n) { return n / 32u * 34u; }
+float dot32(uint rb, uint j) {
+    uint b = rb + j * 34u;
+    float s = 0.0;
+    for (uint l = 0; l < 32u; l++) s += float(i8(b + 2u + l)) * x[j * 32u + l];
+    return s * f16(b);
+}
+#elif defined(TYPE_Q4_0)  // f16 d, u8 q[16]: low nibbles = 0..15, high = 16..31
+uint row_bytes(uint n) { return n / 32u * 18u; }
+float dot32(uint rb, uint j) {
+    uint b = rb + j * 18u;
+    float s = 0.0;
+    for (uint l = 0; l < 16u; l++) {
+        uint q = u8(b + 2u + l);
+        s += (float(q & 15u) - 8.0) * x[j * 32u + l] + (float(q >> 4) - 8.0) * x[j * 32u + l + 16u];
+    }
+    return s * f16(b);
+}
+#elif defined(TYPE_Q4_K)  // f16 d, f16 dmin, u8 scales[12], u8 qs[128]; 8 groups of 32
+uint row_bytes(uint n) { return n / 256u * 144u; }
+float dot32(uint rb, uint j) {
+    uint b = rb + (j >> 3) * 144u, g = j & 7u, sc, m;
+    if (g < 4u) {
+        sc = u8(b + 4u + g) & 63u;
+        m = u8(b + 8u + g) & 63u;
+    } else {
+        sc = (u8(b + 8u + g) & 15u) | ((u8(b + g) >> 6) << 4);
+        m = (u8(b + 8u + g) >> 4) | ((u8(b + 4u + g) >> 6) << 4);
+    }
+    uint qs = b + 16u + 32u * (g >> 1), shift = (g & 1u) * 4u;
+    float s = 0.0, xs = 0.0;
+    for (uint l = 0; l < 32u; l++) {
+        float xv = x[j * 32u + l];
+        s += float((u8(qs + l) >> shift) & 15u) * xv;
+        xs += xv;
+    }
+    return f16(b) * float(sc) * s - f16(b + 2u) * float(m) * xs;
+}
+#elif defined(TYPE_Q6_K)  // u8 ql[128], u8 qh[64], i8 scales[16], f16 d; groups of 16
+uint row_bytes(uint n) { return n / 256u * 210u; }
+float dot32(uint rb, uint j) {
+    uint b = rb + (j >> 3) * 210u, g = j & 7u, h = g >> 2, k = g & 3u;
+    uint ql = b + 64u * h + 32u * (k & 1u), qh = b + 128u + 32u * h;
+    float s0 = 0.0, s1 = 0.0;
+    for (uint l = 0; l < 32u; l++) {
+        uint lo = u8(ql + l);
+        lo = k < 2u ? lo & 15u : lo >> 4;
+        float q = float(lo | (((u8(qh + l) >> (2u * k)) & 3u) << 4)) - 32.0;
+        if (l < 16u) s0 += q * x[j * 32u + l];
+        else s1 += q * x[j * 32u + l];
+    }
+    uint sc = b + 192u + 8u * h + 2u * k;
+    return f16(b + 208u) * (float(i8(sc)) * s0 + float(i8(sc + 1u)) * s1);
+}
+#endif
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    if (row >= p.n_out) return;  // uniform across the workgroup
+    uint tid = gl_LocalInvocationID.x, rb = row * row_bytes(p.n_in);
+    float s = 0.0;
+    for (uint j = tid; j < p.n_in / 32u; j += 64u) s += dot32(rb, j);
+    red[tid] = s;
+    barrier();
+    for (uint k = 32u; k > 0u; k >>= 1) {
+        if (tid < k) red[tid] += red[tid + k];
+        barrier();
+    }
+    if (tid == 0u) {
+        float v = red[0];
+        if ((p.flags & 1u) != 0u) v += bias[row];
+        if ((p.flags & 2u) != 0u) v += y[p.y_off + row];
+        y[p.y_off + row] = v;
+    }
+}

@@ -1,0 +1,56 @@
+#version 450
+// causal attention for one new token; one workgroup per query head.
+// k/v caches hold [pos][n_head_kv * hd] for this layer starting at cache_off.
+// ponytail: scores go through a global scratch buffer; M4 replaces this with flash-style online softmax.
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly buffer Q { float q[]; };
+layout(binding = 1) readonly buffer K { float kc[]; };
+layout(binding = 2) readonly buffer Vc { float vc[]; };
+layout(binding = 3) buffer A { float att[]; };
+layout(binding = 4) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n_head, n_head_kv, hd, n_pos, cache_off, att_stride; float scale; } p;
+shared float red[64];
+
+void main() {
+    uint h = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x;
+    uint kv_dim = p.n_head_kv * p.hd, kvo = p.cache_off + (h / (p.n_head / p.n_head_kv)) * p.hd;
+    uint qo = h * p.hd, ao = h * p.att_stride;
+
+    float mx = -1e30;
+    for (uint t = tid; t < p.n_pos; t += 64u) {
+        float s = 0.0;
+        for (uint i = 0; i < p.hd; i++) s += q[qo + i] * kc[kvo + t * kv_dim + i];
+        s *= p.scale;
+        att[ao + t] = s;
+        mx = max(mx, s);
+    }
+    red[tid] = mx;
+    barrier();
+    for (uint k = 32u; k > 0u; k >>= 1) {
+        if (tid < k) red[tid] = max(red[tid], red[tid + k]);
+        barrier();
+    }
+    mx = red[0];
+    barrier();
+
+    float sum = 0.0;
+    for (uint t = tid; t < p.n_pos; t += 64u) {
+        float e = exp(att[ao + t] - mx);
+        att[ao + t] = e;
+        sum += e;
+    }
+    red[tid] = sum;
+    memoryBarrierBuffer();
+    barrier();
+    for (uint k = 32u; k > 0u; k >>= 1) {
+        if (tid < k) red[tid] += red[tid + k];
+        barrier();
+    }
+    float inv = 1.0 / red[0];
+
+    for (uint i = tid; i < p.hd; i += 64u) {
+        float acc = 0.0;
+        for (uint t = 0; t < p.n_pos; t++) acc += att[ao + t] * vc[kvo + t * kv_dim + i];
+        o[qo + i] = acc * inv;
+    }
+}

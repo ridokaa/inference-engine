@@ -1,0 +1,22 @@
+#version 450
+// out = x / rms(x) * weight; single workgroup
+layout(local_size_x = 256) in;
+layout(binding = 0) readonly buffer X { float x[]; };
+layout(binding = 1) readonly buffer Wt { float wt[]; };
+layout(binding = 2) writeonly buffer O { float o[]; };
+layout(push_constant) uniform P { uint n; float eps; } p;
+shared float red[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float s = 0.0;
+    for (uint i = tid; i < p.n; i += 256u) s += x[i] * x[i];
+    red[tid] = s;
+    barrier();
+    for (uint k = 128u; k > 0u; k >>= 1) {
+        if (tid < k) red[tid] += red[tid + k];
+        barrier();
+    }
+    float scale = inversesqrt(red[0] / float(p.n) + p.eps);
+    for (uint i = tid; i < p.n; i += 256u) o[i] = x[i] * scale * wt[i];
+}
